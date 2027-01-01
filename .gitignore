@@ -1,0 +1,14 @@
+node_modules
+dist
+*.local
+.env
+.env.*
+!.env.example
+*.tsbuildinfo
+.firebase
+firebase-debug.log
+firestore-debug.log
+.DS_Store
+# Chave da conta de serviço do Firebase: acesso total ao projeto
+*firebase-adminsdk*.json
+chave.json

@@ -1,0 +1,36 @@
+{
+  "name": "car-history",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "docs:kg": "node docs/kg/build-kg.mjs",
+    "check": "npm run typecheck && npm test && node script/check-text.mjs && node docs/kg/build-kg.mjs --check",
+    "emulators": "npx -y firebase-tools@16 emulators:start --project demo-car-history --only auth,firestore",
+    "test:rules": "npx -y firebase-tools@16 emulators:exec --project demo-car-history --only auth,firestore \"node script/check-rules.mjs\""
+  },
+  "dependencies": {
+    "@cantoo/pdf-lib": "^2.11.1",
+    "@fontsource/barlow": "^6.0.2",
+    "@fontsource/barlow-semi-condensed": "^6.0.2",
+    "firebase": "^13.5.1",
+    "lucide-react": "^1.97.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "fake-indexeddb": "^6.2.9",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vite-plugin-pwa": "^2.0.0",
+    "vitest": "^5.1.2"
+  }
+}

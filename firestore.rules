@@ -1,0 +1,81 @@
+rules_version = '2';
+
+// Cada histórico é uma conta do Firebase Auth (a placa e a senha), e o caminho
+// dele leva o uid dessa conta. Nada é legível sem entrar: a placa é pública, e
+// saber a placa não pode bastar para ler os documentos do carro.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isOwner(vehicleId) {
+      return request.auth != null && request.auth.uid == vehicleId;
+    }
+
+    // A placa da conta, tirada do e-mail sintético (abc1c34@placa.example.com).
+    function accountPlate() {
+      return request.auth.token.email.split('@')[0].upper();
+    }
+
+    function optionalInt(data, field, max) {
+      return data[field] == null || (data[field] is int && data[field] >= 0 && data[field] <= max);
+    }
+
+    function optionalDay(data, field) {
+      return data[field] == null
+        || (data[field] is string && data[field].matches('[0-9]{4}-[0-9]{2}-[0-9]{2}'));
+    }
+
+    match /vehicles/{vehicleId} {
+      allow get: if isOwner(vehicleId);
+      allow list: if false;
+      allow create, update: if isOwner(vehicleId)
+                            && request.resource.data.plate == accountPlate()
+                            && optionalInt(request.resource.data, 'km', 9999999)
+                            && optionalDay(request.resource.data, 'kmDate');
+      allow delete: if isOwner(vehicleId);
+
+      match /records/{recordId} {
+        allow read, delete: if isOwner(vehicleId);
+        allow create, update: if isOwner(vehicleId)
+                              && request.resource.data.kind in ['manutencao', 'documento', 'imposto', 'multa',
+                                                                'seguro', 'vistoria', 'abastecimento', 'outro']
+                              && request.resource.data.title is string
+                              && request.resource.data.title.size() > 0
+                              && request.resource.data.title.size() <= 200
+                              && request.resource.data.date is string
+                              && request.resource.data.date.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}')
+                              && optionalInt(request.resource.data, 'km', 9999999)
+                              && optionalInt(request.resource.data, 'amount', 99999999999)
+                              && optionalInt(request.resource.data, 'dueKm', 9999999)
+                              && optionalDay(request.resource.data, 'dueDate')
+                              && request.resource.data.dueDone is bool
+                              && request.resource.data.items is list
+                              && request.resource.data.items.size() <= 200
+                              && request.resource.data.extras is list
+                              && request.resource.data.extras.size() <= 60
+                              && request.resource.data.files is list
+                              && request.resource.data.files.size() <= 60
+                              && request.resource.data.source in ['ai', 'manual'];
+      }
+
+      // Foto reduzida ou PDF. O conteúdo vai em pedaços de até 900 KB, porque
+      // o documento do Firestore não passa de 1 MiB.
+      match /files/{fileId} {
+        allow read, delete: if isOwner(vehicleId);
+        allow create, update: if isOwner(vehicleId)
+                              && request.resource.data.mimeType in ['image/jpeg', 'application/pdf']
+                              && request.resource.data.size is int
+                              && request.resource.data.size <= 10485760
+                              && request.resource.data.chunks is int
+                              && request.resource.data.chunks <= 12;
+
+        match /chunks/{chunkId} {
+          allow read, delete: if isOwner(vehicleId);
+          allow create, update: if isOwner(vehicleId)
+                                && chunkId.matches('0[01][0-9]')
+                                && request.resource.data.keys().hasOnly(['data'])
+                                && request.resource.data.data is bytes;
+        }
+      }
+    }
+  }
+}

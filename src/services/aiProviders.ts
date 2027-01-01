@@ -1,0 +1,528 @@
+/**
+ * Camada de provedores de IA: uma função só (`runCompletion`) que esconde
+ * quatro provedores e a fila de modelos de reserva. Quem usa monta um
+ * `system`, as partes da mensagem e lê o texto que volta.
+ *
+ * O app não tem servidor, então a chamada sai do navegador direto para o
+ * provedor, com `fetch` e sem SDK: são quatro provedores atrás da mesma
+ * interface pobre (texto e arquivos entram, texto sai), e é isso que deixa
+ * trocar de provedor por configuração. Ver docs/11-servico-de-ia.md.
+ */
+import { sha256Hex } from '../utils/crypto';
+import type { AiModelEntry, AiProvider } from '../types';
+
+export const AI_PROVIDER_LABEL: Record<AiProvider, string> = {
+  claude: 'Claude (Anthropic)',
+  openai: 'OpenAI',
+  gemini: 'Gemini (Google)',
+  ollama: 'Ollama (no seu computador)',
+};
+
+/** Modelo usado quando o item da fila não escolhe um. */
+export const DEFAULT_AI_MODELS: Record<AiProvider, string> = {
+  claude: 'claude-opus-5-6',
+  openai: 'gpt-5',
+  gemini: 'gemini-3.5-flash',
+  ollama: 'qwen2.5vl',
+};
+
+export const DEFAULT_OLLAMA_URL = 'http://localhost:11434';
+
+/** Principal mais cinco reservas. */
+export const MAX_AI_MODEL_CHAIN = 6;
+
+export interface AiModelOption {
+  id: string;
+  name: string;
+}
+
+/**
+ * Catálogo embutido: é o que a tela mostra quando a lista ao vivo do provedor
+ * não responde. Envelhece a cada lançamento, por isso a lista ao vivo vem
+ * primeiro e o "Outro modelo" cobre o resto.
+ */
+export const AI_MODEL_CATALOG: Record<AiProvider, AiModelOption[]> = {
+  claude: [
+    { id: 'claude-opus-5-6', name: 'Claude Opus 5.6' },
+    { id: 'claude-sonnet-5-6', name: 'Claude Sonnet 5.6' },
+    { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5 (mais barato)' },
+  ],
+  openai: [
+    { id: 'gpt-5', name: 'GPT-5' },
+    { id: 'gpt-5-mini', name: 'GPT-5 mini' },
+  ],
+  gemini: [
+    { id: 'gemini-3.5-flash', name: 'Gemini 3.5 Flash' },
+    { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite' },
+    { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' },
+  ],
+  ollama: [
+    { id: 'qwen2.5vl', name: 'Qwen 2.5 VL' },
+    { id: 'gemma3', name: 'Gemma 3' },
+    { id: 'llama3.2-vision', name: 'Llama 3.2 Vision' },
+  ],
+};
+
+/**
+ * Pedaço da mensagem. A ordem importa: o texto "Página 3" antes do arquivo é
+ * o que deixa o modelo dizer de onde veio cada informação. `data` é base64 sem
+ * o prefixo `data:`.
+ */
+export type ChatPart =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mimeType: string; data: string }
+  | { type: 'pdf'; name: string; data: string };
+
+// ---------------------------------------------------------------------------
+// Erros
+// ---------------------------------------------------------------------------
+
+/** Por que um modelo falhou; decide se ele vai para a quarentena e por quanto tempo. */
+export type AiFailureKind = 'limit' | 'model' | 'credential' | 'network' | 'other';
+
+/** Erro vindo do provedor (ou do caminho até ele): repetir não adianta. */
+export class AiProviderError extends Error {
+  constructor(
+    message: string,
+    readonly provider: AiProvider,
+    readonly model: string,
+    readonly kind: AiFailureKind,
+    /** Segundos pedidos pelo cabeçalho `retry-after`, quando veio. */
+    readonly retryAfter: number | null = null,
+  ) {
+    super(message);
+  }
+}
+
+/** Erro de conteúdo: o modelo respondeu, mas fora do formato. Vale repetir. */
+export class AiContentError extends Error {}
+
+/** A frase do provedor, pronta para a tela. */
+export function aiErrorMessage(err: unknown): string {
+  if (err instanceof AiProviderError) {
+    return `${AI_PROVIDER_LABEL[err.provider]}, ${err.model}: ${err.message}`;
+  }
+  return err instanceof Error ? err.message : 'Falha desconhecida ao chamar a IA.';
+}
+
+const LIMIT_TEXT = /rate.?limit|quota|resource_exhausted|overloaded|too many requests|capacity/i;
+const KEY_TEXT = /api key not valid|invalid.{0,10}api.?key|invalid x-api-key|incorrect api key|authentication/i;
+
+export function classifyFailure(status: number, message: string): AiFailureKind {
+  if ([429, 529, 502, 503, 504].includes(status) || LIMIT_TEXT.test(message)) return 'limit';
+  if (status === 404) return 'model';
+  if (status === 401 || status === 403 || (status === 400 && KEY_TEXT.test(message))) return 'credential';
+  return 'other';
+}
+
+async function errorFromResponse(res: Response, provider: AiProvider, model: string): Promise<AiProviderError> {
+  let message = '';
+  try {
+    const body = (await res.json()) as { error?: { message?: string } | string; message?: string };
+    message = (typeof body.error === 'string' ? body.error : body.error?.message) ?? body.message ?? '';
+  } catch {
+    // corpo sem JSON: fica o status
+  }
+  // O Gemini às vezes repete o JSON do erro dentro da própria mensagem.
+  message = message.replace(/\s*\{[\s\S]*\}\s*$/, '').trim() || `HTTP ${res.status}`;
+  const retry = Number(res.headers.get('retry-after'));
+  return new AiProviderError(message, provider, model, classifyFailure(res.status, message), retry > 0 ? retry : null);
+}
+
+// ---------------------------------------------------------------------------
+// Adaptadores
+// ---------------------------------------------------------------------------
+
+/** Prazo de uma chamada: ler doze páginas e escrever a lista de itens leva tempo. */
+export const CALL_TIMEOUT_MS = 180_000;
+/** Teto de saída. Nos modelos que pensam, o raciocínio gasta do mesmo teto. */
+const MAX_OUTPUT_TOKENS = 16_000;
+
+interface CallInput {
+  provider: AiProvider;
+  model: string;
+  apiKey: string;
+  baseUrl: string;
+  system: string;
+  parts: ChatPart[];
+}
+
+async function post(input: CallInput, url: string, headers: Record<string, string>, body: unknown): Promise<unknown> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+    });
+  } catch (err) {
+    const timeout = err instanceof DOMException && err.name === 'TimeoutError';
+    throw new AiProviderError(
+      timeout ? 'o modelo não respondeu dentro do prazo.' : 'não foi possível conectar. Confira a internet.',
+      input.provider,
+      input.model,
+      timeout ? 'limit' : 'network',
+    );
+  }
+  if (!res.ok) throw await errorFromResponse(res, input.provider, input.model);
+  return res.json();
+}
+
+function refuse(input: CallInput, why: string): AiProviderError {
+  return new AiProviderError(why, input.provider, input.model, 'other');
+}
+
+const CUT_MESSAGE = 'A resposta da IA foi cortada no meio. Tente com menos páginas por vez.';
+
+async function callClaude(input: CallInput): Promise<string> {
+  const json = (await post(
+    input,
+    'https://api.anthropic.com/v1/messages',
+    {
+      'x-api-key': input.apiKey,
+      'anthropic-version': '2023-06-01',
+      // Sem este cabeçalho a API recusa a chamada feita de um navegador.
+      'anthropic-dangerous-direct-browser-access': 'true',
+    },
+    {
+      model: input.model,
+      max_tokens: MAX_OUTPUT_TOKENS,
+      system: input.system,
+      messages: [
+        {
+          role: 'user',
+          content: input.parts.map((p) =>
+            p.type === 'text'
+              ? { type: 'text', text: p.text }
+              : {
+                  type: p.type === 'pdf' ? 'document' : 'image',
+                  source: {
+                    type: 'base64',
+                    media_type: p.type === 'pdf' ? 'application/pdf' : p.mimeType,
+                    data: p.data,
+                  },
+                },
+          ),
+        },
+      ],
+    },
+  )) as { content?: { type: string; text?: string }[]; stop_reason?: string };
+  // A recusa vem com HTTP 200: sem olhar o motivo, viraria "resposta vazia".
+  if (json.stop_reason === 'refusal') throw refuse(input, 'o modelo se recusou a ler este documento.');
+  if (json.stop_reason === 'max_tokens') throw new AiContentError(CUT_MESSAGE);
+  // Só os blocos de texto: raciocínio não é resposta.
+  return (json.content ?? []).map((b) => (b.type === 'text' ? (b.text ?? '') : '')).join('');
+}
+
+async function callOpenAi(input: CallInput): Promise<string> {
+  const json = (await post(
+    input,
+    'https://api.openai.com/v1/chat/completions',
+    { authorization: `Bearer ${input.apiKey}` },
+    {
+      model: input.model,
+      // `max_tokens` é recusado pelos modelos de raciocínio; este vale para todos.
+      max_completion_tokens: MAX_OUTPUT_TOKENS,
+      messages: [
+        { role: 'system', content: input.system },
+        {
+          role: 'user',
+          content: input.parts.map((p) => {
+            if (p.type === 'text') return { type: 'text', text: p.text };
+            if (p.type === 'pdf') {
+              return {
+                type: 'file',
+                file: { filename: p.name, file_data: `data:application/pdf;base64,${p.data}` },
+              };
+            }
+            return { type: 'image_url', image_url: { url: `data:${p.mimeType};base64,${p.data}`, detail: 'high' } };
+          }),
+        },
+      ],
+    },
+  )) as { choices?: { message?: { content?: string | null; refusal?: string | null }; finish_reason?: string }[] };
+  const choice = json.choices?.[0];
+  if (choice?.message?.refusal) throw refuse(input, 'o modelo se recusou a ler este documento.');
+  if (choice?.finish_reason === 'length') throw new AiContentError(CUT_MESSAGE);
+  return choice?.message?.content ?? '';
+}
+
+async function callGemini(input: CallInput): Promise<string> {
+  const json = (await post(
+    input,
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(input.model)}:generateContent`,
+    // A chave vai no cabeçalho, e não na URL, para não ficar em histórico nem
+    // em log de proxy.
+    { 'x-goog-api-key': input.apiKey },
+    {
+      systemInstruction: { parts: [{ text: input.system }] },
+      contents: [
+        {
+          role: 'user',
+          parts: input.parts.map((p) =>
+            p.type === 'text'
+              ? { text: p.text }
+              : { inlineData: { mimeType: p.type === 'pdf' ? 'application/pdf' : p.mimeType, data: p.data } },
+          ),
+        },
+      ],
+      generationConfig: { maxOutputTokens: MAX_OUTPUT_TOKENS },
+    },
+  )) as {
+    candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] }; finishReason?: string }[];
+    promptFeedback?: { blockReason?: string };
+  };
+  if (json.promptFeedback?.blockReason) throw refuse(input, 'o modelo se recusou a ler este documento.');
+  const candidate = json.candidates?.[0];
+  if (candidate?.finishReason === 'MAX_TOKENS') throw new AiContentError(CUT_MESSAGE);
+  return (candidate?.content?.parts ?? []).map((p) => (p.thought ? '' : (p.text ?? ''))).join('');
+}
+
+async function callOllama(input: CallInput): Promise<string> {
+  if (input.parts.some((p) => p.type === 'pdf')) {
+    throw refuse(input, 'o Ollama não lê PDF. Envie uma foto do documento ou use outro provedor.');
+  }
+  const base = (input.baseUrl || DEFAULT_OLLAMA_URL).replace(/\/+$/, '');
+  // O Ollama não intercala texto e imagem: o texto vai inteiro e as imagens à
+  // parte, na mesma ordem dos rótulos "Página N".
+  const json = (await post(input, `${base}/api/chat`, {}, {
+    model: input.model,
+    stream: false,
+    messages: [
+      { role: 'system', content: input.system },
+      {
+        role: 'user',
+        content: input.parts.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join('\n\n'),
+        images: input.parts.flatMap((p) => (p.type === 'image' ? [p.data] : [])),
+      },
+    ],
+  })) as { message?: { content?: string }; error?: string };
+  if (json.error) throw refuse(input, json.error);
+  return json.message?.content ?? '';
+}
+
+const ADAPTERS: Record<AiProvider, (input: CallInput) => Promise<string>> = {
+  claude: callClaude,
+  openai: callOpenAi,
+  gemini: callGemini,
+  ollama: callOllama,
+};
+
+// ---------------------------------------------------------------------------
+// Fila de modelos
+// ---------------------------------------------------------------------------
+
+/** Item da fila pronto para chamar: modelo resolvido e credencial herdada. */
+export interface ResolvedAiEntry extends AiModelEntry {
+  /** Posição na configuração (0 é o principal), para a tela apontar o item. */
+  position: number;
+}
+
+/**
+ * Monta a fila: modelo vazio vira o padrão do provedor, e reserva sem chave
+ * herda a do item anterior do mesmo provedor (no Ollama, a URL). Item sem
+ * credencial fica fora.
+ */
+export function resolveAiChain(chain: AiModelEntry[]): ResolvedAiEntry[] {
+  const out: ResolvedAiEntry[] = [];
+  const keys = new Map<AiProvider, string>();
+  const urls = new Map<AiProvider, string>();
+  chain.slice(0, MAX_AI_MODEL_CHAIN).forEach((entry, position) => {
+    const { provider } = entry;
+    const apiKey = entry.apiKey.trim() || keys.get(provider) || '';
+    const baseUrl = entry.baseUrl.trim() || urls.get(provider) || '';
+    if (apiKey) keys.set(provider, apiKey);
+    if (baseUrl) urls.set(provider, baseUrl);
+    if (provider !== 'ollama' && !apiKey) return;
+    out.push({
+      position,
+      provider,
+      model: entry.model.trim() || DEFAULT_AI_MODELS[provider],
+      apiKey,
+      baseUrl: provider === 'ollama' ? baseUrl || DEFAULT_OLLAMA_URL : '',
+    });
+  });
+  return out;
+}
+
+export function aiChainUsable(chain: AiModelEntry[]): boolean {
+  return resolveAiChain(chain).length > 0;
+}
+
+interface Quarantine {
+  until: number;
+  kind: AiFailureKind;
+  message: string;
+}
+
+// Quarentena em memória da aba: some ao recarregar, o que só faz o app tentar
+// todos de novo. A chave leva o hash da credencial, nunca a credencial.
+const quarantine = new Map<string, Quarantine>();
+const QUARANTINE_DEFAULT_MS = 60_000;
+const QUARANTINE_MAX_MS = 10 * 60_000;
+const QUARANTINE_MODEL_MS = 30 * 60_000;
+
+async function entryId(e: ResolvedAiEntry): Promise<string> {
+  const cred = e.provider === 'ollama' ? e.baseUrl : e.apiKey;
+  return `${e.provider}|${e.model}|${(await sha256Hex(cred)).slice(0, 16)}`;
+}
+
+function quarantineFor(err: AiProviderError, hasAlternative: boolean): number {
+  if (err.kind === 'limit') {
+    return Math.min(err.retryAfter ? err.retryAfter * 1000 : QUARANTINE_DEFAULT_MS, QUARANTINE_MAX_MS);
+  }
+  // Modelo retirado responde 404 para sempre e chave recusada não melhora
+  // sozinha. Sem reserva, porém, não há para onde ir.
+  if (err.kind === 'model' && hasAlternative) return QUARANTINE_MODEL_MS;
+  if (err.kind === 'credential' && hasAlternative) return QUARANTINE_DEFAULT_MS;
+  return 0;
+}
+
+export interface CompletionResult {
+  text: string;
+  provider: AiProvider;
+  model: string;
+}
+
+/**
+ * Chama a fila: o primeiro item que responder ganha. Item em quarentena vai
+ * para o fim, sem sumir: se todos os outros falharem, ele ainda é tentado.
+ * Todos falhando, o erro repassado é o da primeira tentativa, que é o que diz
+ * o que aconteceu com o modelo escolhido como principal.
+ */
+export async function runCompletion(opts: {
+  chain: AiModelEntry[];
+  system: string;
+  parts: ChatPart[];
+}): Promise<CompletionResult> {
+  const resolved = resolveAiChain(opts.chain);
+  if (resolved.length === 0) throw new Error('A IA ainda não está configurada.');
+  const ids = await Promise.all(resolved.map(entryId));
+  const now = Date.now();
+  const order = resolved
+    .map((entry, i) => ({ entry, id: ids[i], held: (quarantine.get(ids[i])?.until ?? 0) > now }))
+    .sort((a, b) => Number(a.held) - Number(b.held));
+
+  let first: unknown = null;
+  for (const { entry, id } of order) {
+    try {
+      const text = await ADAPTERS[entry.provider]({ ...entry, system: opts.system, parts: opts.parts });
+      if (!text.trim()) throw refuse({ ...entry, system: '', parts: [] }, 'a resposta veio vazia.');
+      quarantine.delete(id);
+      return { text, provider: entry.provider, model: entry.model };
+    } catch (err) {
+      first ??= err;
+      if (err instanceof AiProviderError) {
+        const ms = quarantineFor(err, order.length > 1);
+        if (ms > 0) quarantine.set(id, { until: Date.now() + ms, kind: err.kind, message: err.message });
+      }
+    }
+  }
+  throw first;
+}
+
+export interface AiEntryHealth {
+  position: number;
+  kind: AiFailureKind;
+  message: string;
+}
+
+/** Itens da fila em quarentena agora, com o motivo, para a tela de configuração. */
+export async function chainHealth(chain: AiModelEntry[]): Promise<AiEntryHealth[]> {
+  const resolved = resolveAiChain(chain);
+  const ids = await Promise.all(resolved.map(entryId));
+  return resolved.flatMap((entry, i) => {
+    const q = quarantine.get(ids[i]);
+    return q && q.until > Date.now() ? [{ position: entry.position, kind: q.kind, message: q.message }] : [];
+  });
+}
+
+/**
+ * Primeiro objeto JSON do texto: aceita a resposta dentro de cerca de código
+ * ou solta, e pega do primeiro `{` ao último `}`.
+ */
+export function parseJsonObject(text: string): Record<string, unknown> {
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  const body = fenced ? fenced[1] : text;
+  const start = body.indexOf('{');
+  const end = body.lastIndexOf('}');
+  if (start < 0 || end <= start) throw new AiContentError('A IA respondeu fora do formato esperado.');
+  try {
+    return JSON.parse(body.slice(start, end + 1)) as Record<string, unknown>;
+  } catch {
+    throw new AiContentError('A IA respondeu com um conteúdo incompleto.');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Lista de modelos ao vivo
+// ---------------------------------------------------------------------------
+
+const LIST_TIMEOUT_MS = 8_000;
+const LIST_CACHE_MS = 10 * 60_000;
+const listCache = new Map<string, { at: number; models: AiModelOption[] }>();
+
+/** Modelos que não leem documento: ficam fora do seletor. */
+const NOT_READER =
+  /embed|whisper|tts|dall-e|image|imagen|veo|audio|realtime|moderation|transcribe|search|instruct|aqa|live|robotics|computer-use|babbage|davinci/i;
+
+async function getJson(url: string, headers: Record<string, string>): Promise<unknown> {
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(LIST_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function fetchLiveModels(provider: AiProvider, apiKey: string, baseUrl: string): Promise<AiModelOption[]> {
+  if (provider === 'claude') {
+    const json = (await getJson('https://api.anthropic.com/v1/models?limit=100', {
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true',
+    })) as { data?: { id: string; display_name?: string }[] };
+    return (json.data ?? []).map((m) => ({ id: m.id, name: m.display_name || m.id }));
+  }
+  if (provider === 'openai') {
+    const json = (await getJson('https://api.openai.com/v1/models', {
+      authorization: `Bearer ${apiKey}`,
+    })) as { data?: { id: string; created?: number }[] };
+    return (json.data ?? [])
+      .filter((m) => /^(gpt-|o\d|chatgpt-)/.test(m.id) && !NOT_READER.test(m.id))
+      .sort((a, b) => (b.created ?? 0) - (a.created ?? 0))
+      .map((m) => ({ id: m.id, name: m.id }));
+  }
+  if (provider === 'gemini') {
+    const json = (await getJson('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', {
+      'x-goog-api-key': apiKey,
+    })) as { models?: { name: string; displayName?: string; supportedGenerationMethods?: string[] }[] };
+    return (json.models ?? [])
+      .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+      .map((m) => ({ id: m.name.replace(/^models\//, ''), name: m.displayName || m.name }))
+      .filter((m) => !NOT_READER.test(m.id));
+  }
+  const base = (baseUrl || DEFAULT_OLLAMA_URL).replace(/\/+$/, '');
+  const json = (await getJson(`${base}/api/tags`, {})) as { models?: { name: string }[] };
+  return (json.models ?? []).map((m) => ({ id: m.name, name: m.name }));
+}
+
+/** Modelos do provedor, ao vivo; qualquer falha devolve o catálogo embutido. */
+export async function listModels(
+  provider: AiProvider,
+  apiKey: string,
+  baseUrl: string,
+): Promise<{ models: AiModelOption[]; live: boolean }> {
+  const fallback = { models: AI_MODEL_CATALOG[provider], live: false };
+  const cred = provider === 'ollama' ? baseUrl || DEFAULT_OLLAMA_URL : apiKey.trim();
+  if (!cred) return fallback;
+  const cacheKey = `${provider}|${(await sha256Hex(cred)).slice(0, 16)}`;
+  const cached = listCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < LIST_CACHE_MS) return { models: cached.models, live: true };
+  try {
+    const models = await fetchLiveModels(provider, apiKey.trim(), baseUrl);
+    if (models.length === 0) return fallback;
+    listCache.set(cacheKey, { at: Date.now(), models });
+    return { models, live: true };
+  } catch {
+    return fallback;
+  }
+}

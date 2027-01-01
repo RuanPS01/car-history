@@ -41,9 +41,35 @@ Listados no [README](../README.md#comandos). `npm run emulators` e
 ## 2.4 Publicação
 
 [.github/workflows/deploy.yml](../.github/workflows/deploy.yml) roda em push na
-`main`: instala, `npm run check`, build e GitHub Pages. As regras do Firestore
-**não** são publicadas pela pipeline; é um passo manual, descrito no
-[README](../README.md#guardar-na-nuvem-firebase).
+`main`, em quatro etapas. Cada uma só começa se a anterior passou.
+
+| Etapa | O que faz |
+|---|---|
+| Conferir | `npm run check` e `npm run test:rules` |
+| Firebase | [script/deploy-firebase.mjs](../script/deploy-firebase.mjs): banco, regras, app web e login por senha |
+| Gerar o site | build com os valores que a etapa anterior buscou |
+| Publicar o site | GitHub Pages |
+
+| Decisão | Por quê |
+|---|---|
+| Firebase antes do site | app novo com regras antigas teria gravações recusadas |
+| Regras testadas antes de publicar | entram sozinhas em produção; um erro ali abre ou tranca todos os históricos |
+| Uma secret só, `FIREBASE_SERVICE_ACCOUNT` | o resto se descobre com ela, e valor copiado à mão é valor que fica velho |
+| Firebase em etapa separada, sem `npm ci` | nenhuma dependência do app roda perto da chave |
+| Sem a secret, publica em modo local com aviso | dá para ver o site antes de criar o projeto |
+| A build para se a configuração não chegar | sairia em modo local, e quem usa a nuvem veria o histórico vazio |
+
+O script pode rodar quantas vezes for preciso: só cria o que falta. Para saber se o
+login está ligado, tenta entrar com um endereço que não é placa e lê a recusa. Se
+não conseguir ligar, para e diz onde clicar.
+
+A região do banco está em [firebase.json](../firebase.json) e só vale na criação; o
+Firebase não deixa mudar depois. Ativar o GitHub Pages é manual, porque o token da
+pipeline não tem essa permissão. O passo a passo está no
+[README](../README.md#publicar-no-github-pages).
+
+Testar mudanças no script exige um projeto de verdade:
+`FIREBASE_SERVICE_ACCOUNT="$(cat chave.json)" node script/deploy-firebase.mjs`.
 
 ## 2.5 Avisos conhecidos
 

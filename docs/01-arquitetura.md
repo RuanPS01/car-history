@@ -38,7 +38,7 @@ flowchart TD
 | `src/types.ts` | todos os tipos do domínio | nada |
 | `public/` | ícones e o pedaço do service worker que recebe compartilhamentos | nada |
 | `tests/` | testes das regras, da leitura da IA, do PDF e do modo local | |
-| `script/` | conferências e gerador de ícones | |
+| `script/` | conferências, preparo do Firebase e gerador de ícones | |
 
 A exceção é [src/utils/filter.ts](../src/utils/filter.ts), que usa os rótulos de
 `services/records.ts`.

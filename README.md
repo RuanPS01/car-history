@@ -32,23 +32,26 @@ Com o Firebase o mesmo histórico abre em qualquer aparelho com a placa e a senh
 
 1. Crie um projeto em [console.firebase.google.com](https://console.firebase.google.com).
    O plano gratuito (Spark) basta.
-2. Em **Authentication**, método de login, ative **E-mail/senha**. O app usa a
-   placa como conta; nenhum e-mail é pedido nem enviado.
-3. Em **Firestore Database**, crie o banco em modo de produção.
-4. Em **Configurações do projeto**, Seus apps, registre um app **Web** e copie os
-   valores para um arquivo `.env` (use o [.env.example](.env.example) de modelo).
-5. Publique as regras de acesso, trocando `ID_DO_PROJETO` pelo seu:
+2. Em **Configurações do projeto**, **Contas de serviço**, clique em **Gerar nova
+   chave privada** e guarde o arquivo JSON.
+3. No [IAM do Google Cloud](https://console.cloud.google.com/iam-admin/iam),
+   escolha o mesmo projeto, edite a conta `firebase-adminsdk` e acrescente os
+   papéis **Firebase Admin** e **Service Usage Admin**.
+4. Siga [Publicar no GitHub Pages](#publicar-no-github-pages).
 
-```bash
-npx firebase-tools@16 login
-```
+O resto é com a pipeline: ela cria o banco, publica as regras de acesso, registra o
+app web e liga o login por senha. O que já existir no projeto é aproveitado.
 
-```bash
-npx firebase-tools@16 deploy --only firestore:rules --project ID_DO_PROJETO
-```
+O banco novo nasce em São Paulo (`southamerica-east1`, em
+[firebase.json](firebase.json)), e **a região não muda depois**. Para usar outra,
+troque antes da primeira publicação.
 
-**Não pule o passo 5.** São as regras de [firestore.rules](firestore.rules) que
-impedem uma conta de ler o histórico de outra.
+A chave dá acesso total ao projeto: nunca a coloque no repositório, e apague o
+arquivo do computador depois de criar a secret.
+
+Para usar a nuvem também no computador, copie os valores do app web
+(**Configurações do projeto**, Seus apps) para um arquivo `.env`, com o
+[.env.example](.env.example) de modelo.
 
 Quem usou o modo local leva os dados para a nuvem pela tela Veículo: baixe a
 cópia de segurança antes e restaure depois de criar o histórico no Firebase.
@@ -63,14 +66,21 @@ provedor. O custo de cada leitura é cobrado na sua conta do provedor. Detalhes 
 
 ## Publicar no GitHub Pages
 
-A pipeline [.github/workflows/deploy.yml](.github/workflows/deploy.yml) confere,
-gera e publica o app a cada push na `main`.
+A cada push na `main`, a pipeline
+[.github/workflows/deploy.yml](.github/workflows/deploy.yml) confere o projeto,
+prepara o Firebase e publica o site, nessa ordem. Se uma etapa falha, as seguintes
+não rodam. Dá para rodar de novo em **Actions**, **Publicar**, **Run workflow**.
 
-1. No repositório, em **Settings**, **Pages**, escolha **GitHub Actions** como origem.
-2. Em **Settings**, **Secrets and variables**, **Actions**, crie as secrets
-   `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`,
-   `VITE_FIREBASE_PROJECT_ID` e `VITE_FIREBASE_APP_ID`. Sem elas o site publicado
-   funciona, mas em modo local.
+Duas coisas são feitas uma vez só, no repositório:
+
+1. Em **Settings**, **Pages**, escolha **GitHub Actions** como origem.
+2. Em **Settings**, **Secrets and variables**, **Actions**, crie a secret:
+
+| Secret | Conteúdo |
+|---|---|
+| `FIREBASE_SERVICE_ACCOUNT` | o arquivo JSON da conta de serviço, inteiro |
+
+Sem a secret, o site é publicado em modo local e a pipeline mostra um aviso.
 
 No celular, abra o endereço e escolha "Instalar app" (Android) ou "Adicionar à
 Tela de Início" (iPhone). No Android instalado, o Car History também aparece no

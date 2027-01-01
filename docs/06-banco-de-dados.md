@@ -104,6 +104,7 @@ Ao sair, o cache do aparelho é apagado, depois de esperar o que está na fila.
 1. Campo novo entra em `src/types.ts`, com valor inicial em `emptyFields` ou
    `emptyVehicle`.
 2. Registro antigo não tem o campo: trate a ausência na leitura.
-3. Atualize as regras, o `check-rules.mjs` e este documento, e **publique as
-   regras antes do app**.
+3. Atualize as regras, o `check-rules.mjs` e este documento. A pipeline publica as
+   regras antes do site (ver [2.4](02-tecnologias.md#24-publicação)). Quem ainda está
+   com o app antigo aberto grava no formato antigo: as regras novas precisam aceitar.
 4. Mudança incompatível sobe a `VERSION` de [backup.ts](../src/services/backup.ts).

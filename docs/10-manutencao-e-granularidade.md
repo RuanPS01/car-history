@@ -43,7 +43,8 @@ fora.
 
 - Regra nova em `utils/` ou `services/` entra com teste do caso que a motivou.
 - Tela não tem teste automático: confira no navegador.
-- Regra do Firestore tem o próprio conferidor, `npm run test:rules`.
+- Regra do Firestore tem o próprio conferidor, `npm run test:rules`, que a pipeline
+  roda antes de publicar.
 - Nenhum teste chama provedor de IA de verdade.
 
 ## 10.5 Dependência nova
